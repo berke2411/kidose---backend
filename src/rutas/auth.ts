@@ -1,7 +1,8 @@
 import bcrypt from "bcryptjs";
 import { Router } from "express";
 
-import { autenticar, crearToken, usuarioPublico } from "../auth";
+import { autenticar, cargarPerfil, crearToken, incluirPerfil, usuarioPublico } from "../auth";
+import { ESTADO_BAJA, ESTADO_PENDIENTE, ESTADO_RECHAZADA } from "../estados";
 import { prisma } from "../prisma";
 import {
   limpiarAlergias,
@@ -15,7 +16,7 @@ import {
   validarNombre,
   validarPeso,
 } from "../validaciones";
-import { esAlergenoDelLibro, normalizarPeso } from "../libro";
+import { alergenosPorNombre, normalizarPeso } from "../libro";
 
 export const rutasAuth = Router();
 
@@ -30,22 +31,23 @@ rutasAuth.post("/login", async (req, res) => {
     return;
   }
 
-  const usuario = await prisma.usuario.findUnique({ where: { email }, include: { alergias: true } });
+  const usuario = await prisma.usuario.findUnique({ where: { email }, include: incluirPerfil });
   const coincide = usuario ? await bcrypt.compare(contrasena, usuario.contrasena) : false;
   if (!usuario || !coincide) {
     res.status(401).json({ error: "Email o contraseña incorrectos" });
     return;
   }
 
-  if (usuario.estado === "pendiente") {
+  const estado = usuario.medico?.estado.nombre;
+  if (estado === ESTADO_PENDIENTE) {
     res.status(403).json({ error: "Tu cuenta todavía está pendiente de aprobación" });
     return;
   }
-  if (usuario.estado === "rechazada") {
+  if (estado === ESTADO_RECHAZADA) {
     res.status(403).json({ error: "Tu solicitud de cuenta fue rechazada" });
     return;
   }
-  if (usuario.estado === "baja") {
+  if (estado === ESTADO_BAJA) {
     res.status(403).json({ error: "Tu cuenta fue dada de baja. Comunicate con un administrador" });
     return;
   }
@@ -56,7 +58,7 @@ rutasAuth.post("/login", async (req, res) => {
 // GET /api/auth/yo
 rutasAuth.get("/yo", autenticar, async (_req, res) => {
   const { id } = res.locals.usuario;
-  const usuario = await prisma.usuario.findUnique({ where: { id }, include: { alergias: true } });
+  const usuario = await cargarPerfil(id);
   res.json(usuarioPublico(usuario!));
 });
 
@@ -106,7 +108,7 @@ rutasAuth.post("/registro", async (req, res) => {
       return;
     }
 
-    const registrado = await prisma.matricula.findUnique({ where: { matricula } });
+    const registrado = await prisma.matricula.findUnique({ where: { numero: matricula }, include: { medico: true } });
     if (!registrado) {
       res.status(400).json({ error: "Esta matrícula no figura en el registro" });
       return;
@@ -119,23 +121,26 @@ rutasAuth.post("/registro", async (req, res) => {
       res.status(400).json({ error: "El DNI no coincide con el de la matrícula" });
       return;
     }
-    if (await prisma.usuario.findUnique({ where: { matricula } })) {
+    if (registrado.medico) {
       res.status(409).json({ error: "Ya existe una cuenta con esta matrícula" });
       return;
     }
 
     const medico = await prisma.usuario.create({
       data: {
-        rol,
-        estado: "pendiente",
         nombre: registrado.nombre,
         email,
         contrasena: hash,
         dni,
-        matricula,
-        especialidad: registrado.especialidad,
-        hospital,
+        medico: {
+          create: {
+            matricula: { connect: { id: registrado.id } },
+            hospital: { connectOrCreate: { where: { nombre: hospital }, create: { nombre: hospital } } },
+            estado: { connect: { nombre: ESTADO_PENDIENTE } },
+          },
+        },
       },
+      include: incluirPerfil,
     });
     res.status(201).json(usuarioPublico(medico));
     return;
@@ -154,9 +159,15 @@ rutasAuth.post("/registro", async (req, res) => {
     res.status(400).json({ error: errorPeso });
     return;
   }
+  const pesoKg = normalizarPeso(cuerpo.pesoKg);
+  if (pesoKg === null) {
+    res.status(400).json({ error: "El peso es menor al de las tablas del libro" });
+    return;
+  }
 
-  const alergias = limpiarAlergias(cuerpo.alergias ?? []);
-  if (alergias === null || !alergias.every(esAlergenoDelLibro)) {
+  const nombresAlergias = limpiarAlergias(cuerpo.alergias ?? []);
+  const alergenos = nombresAlergias === null ? null : await alergenosPorNombre(nombresAlergias);
+  if (alergenos === null) {
     res.status(400).json({ error: "Las alergias tienen que ser de la lista del libro" });
     return;
   }
@@ -169,20 +180,22 @@ rutasAuth.post("/registro", async (req, res) => {
 
   const paciente = await prisma.usuario.create({
     data: {
-      rol,
-      estado: "aprobada",
       nombre,
       email,
       contrasena: hash,
       dni,
-      fechaNacimiento,
-      direccion,
-      latitud: cuerpo.latitud,
-      longitud: cuerpo.longitud,
-      pesoKg: normalizarPeso(cuerpo.pesoKg),
-      alergias: { create: alergias.map((alergia) => ({ nombre: alergia })) },
+      paciente: {
+        create: {
+          fechaNacimiento,
+          direccion,
+          latitud: cuerpo.latitud,
+          longitud: cuerpo.longitud,
+          pesoKg,
+          alergias: { create: alergenos.map((alergeno) => ({ alergeno: { connect: { id: alergeno.id } } })) },
+        },
+      },
     },
-    include: { alergias: true },
+    include: incluirPerfil,
   });
   res.status(201).json(usuarioPublico(paciente));
 });

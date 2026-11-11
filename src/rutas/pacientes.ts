@@ -1,17 +1,17 @@
-import type { Usuario } from "@prisma/client";
 import { Router } from "express";
 
-import { autenticar, soloRol, usuarioPublico } from "../auth";
+import { autenticar, cargarPerfil, rolDe, soloRol, usuarioPublico } from "../auth";
+import type { UsuarioSesion } from "../auth";
 import { prisma } from "../prisma";
-import { esAlergenoDelLibro, normalizarPeso } from "../libro";
+import { alergenosPorNombre, normalizarPeso } from "../libro";
 import { limpiarAlergias, parseId, validarPeso } from "../validaciones";
 
 export const rutasPacientes = Router();
 
 rutasPacientes.use(autenticar, soloRol("medico", "paciente"));
 
-function puedeAcceder(usuario: Usuario, pacienteId: number): boolean {
-  return usuario.rol === "medico" || usuario.id === pacienteId;
+function puedeAcceder(usuario: UsuarioSesion, pacienteId: number): boolean {
+  return rolDe(usuario) === "medico" || usuario.id === pacienteId;
 }
 
 // GET /api/pacientes/:id
@@ -26,11 +26,8 @@ rutasPacientes.get("/:id", async (req, res) => {
     return;
   }
 
-  const paciente = await prisma.usuario.findFirst({
-    where: { id, rol: "paciente" },
-    include: { alergias: true },
-  });
-  if (!paciente) {
+  const paciente = await cargarPerfil(id);
+  if (!paciente || !paciente.paciente) {
     res.status(404).json({ error: "No existe el paciente" });
     return;
   }
@@ -44,14 +41,14 @@ rutasPacientes.patch("/:id", async (req, res) => {
     res.status(400).json({ error: "El id no es válido" });
     return;
   }
-  const usuario: Usuario = res.locals.usuario;
+  const usuario: UsuarioSesion = res.locals.usuario;
   if (!puedeAcceder(usuario, id)) {
     res.status(403).json({ error: "No tenés permiso para modificar a este paciente" });
     return;
   }
 
   const { pesoKg, alergias } = req.body ?? {};
-  const data: { pesoKg?: number } = {};
+  let nuevoPeso: number | undefined;
 
   if (pesoKg !== undefined) {
     const error = validarPeso(pesoKg);
@@ -59,48 +56,56 @@ rutasPacientes.patch("/:id", async (req, res) => {
       res.status(400).json({ error });
       return;
     }
-    data.pesoKg = normalizarPeso(pesoKg) ?? undefined;
+    const peso = normalizarPeso(pesoKg);
+    if (peso === null) {
+      res.status(400).json({ error: "El peso es menor al de las tablas del libro" });
+      return;
+    }
+    nuevoPeso = peso;
   }
 
-  let nuevasAlergias: string[] | null = null;
+  let nombresAlergias: string[] | null = null;
   if (alergias !== undefined) {
-    if (usuario.rol !== "paciente") {
+    if (rolDe(usuario) !== "paciente") {
       res.status(403).json({ error: "Solo el paciente puede cambiar sus alergias" });
       return;
     }
-    nuevasAlergias = limpiarAlergias(alergias);
-    if (nuevasAlergias === null) {
+    nombresAlergias = limpiarAlergias(alergias);
+    if (nombresAlergias === null) {
       res.status(400).json({ error: "Las alergias no son válidas" });
       return;
     }
   }
 
-  if (Object.keys(data).length === 0 && nuevasAlergias === null) {
+  if (nuevoPeso === undefined && nombresAlergias === null) {
     res.status(400).json({ error: "No hay campos para actualizar" });
     return;
   }
 
-  const existe = await prisma.usuario.findFirst({ where: { id, rol: "paciente" }, include: { alergias: true } });
+  const existe = await prisma.paciente.findUnique({ where: { usuarioId: id } });
   if (!existe) {
     res.status(404).json({ error: "No existe el paciente" });
     return;
   }
 
-  const yaCargadas = existe.alergias.map((alergia) => alergia.nombre.toLowerCase());
-  if (nuevasAlergias !== null && !nuevasAlergias.every((nombre) => esAlergenoDelLibro(nombre) || yaCargadas.includes(nombre.toLowerCase()))) {
+  const alergenos = nombresAlergias === null ? null : await alergenosPorNombre(nombresAlergias);
+  if (nombresAlergias !== null && alergenos === null) {
     res.status(400).json({ error: "Las alergias tienen que ser de la lista del libro" });
     return;
   }
 
-  const alergiasFinales = nuevasAlergias;
-  const paciente = await prisma.$transaction(async (tx) => {
-    if (alergiasFinales !== null) {
-      await tx.alergia.deleteMany({ where: { pacienteId: id } });
-      await tx.alergia.createMany({
-        data: alergiasFinales.map((nombre) => ({ nombre, pacienteId: id })),
+  await prisma.$transaction(async (tx) => {
+    if (alergenos !== null) {
+      await tx.pacienteAlergia.deleteMany({ where: { pacienteId: id } });
+      await tx.pacienteAlergia.createMany({
+        data: alergenos.map((alergeno) => ({ pacienteId: id, alergenoId: alergeno.id })),
       });
     }
-    return tx.usuario.update({ where: { id }, data, include: { alergias: true } });
+    if (nuevoPeso !== undefined) {
+      await tx.paciente.update({ where: { usuarioId: id }, data: { pesoKg: nuevoPeso } });
+    }
   });
-  res.json(usuarioPublico(paciente));
+
+  const paciente = await cargarPerfil(id);
+  res.json(usuarioPublico(paciente!));
 });

@@ -1,8 +1,8 @@
-import type { Usuario } from "@prisma/client";
 import { randomBytes } from "node:crypto";
 import { Router } from "express";
 
-import { autenticar, soloRol, usuarioPublico } from "../auth";
+import { autenticar, cargarPerfil, soloRol, usuarioPublico } from "../auth";
+import type { UsuarioSesion } from "../auth";
 import { prisma } from "../prisma";
 import { texto } from "../validaciones";
 
@@ -14,7 +14,7 @@ const MINUTOS_DE_VIDA = 5;
 
 // POST /api/qr
 rutasQr.post("/", soloRol("paciente"), async (_req, res) => {
-  const paciente: Usuario = res.locals.usuario;
+  const paciente: UsuarioSesion = res.locals.usuario;
 
   await prisma.codigoQr.deleteMany({ where: { pacienteId: paciente.id, venceEn: { lt: new Date() } } });
 
@@ -43,9 +43,6 @@ rutasQr.post("/leer", soloRol("medico"), async (req, res) => {
     return;
   }
 
-  const paciente = await prisma.usuario.findUnique({
-    where: { id: codigoQr.pacienteId },
-    include: { alergias: true },
-  });
+  const paciente = await cargarPerfil(codigoQr.pacienteId);
   res.json(usuarioPublico(paciente!));
 });

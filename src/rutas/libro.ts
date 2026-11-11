@@ -1,8 +1,16 @@
 import { Router } from "express";
 
 import { autenticar, soloRol } from "../auth";
-import { ALERGENOS } from "../datos-semilla";
-import { calcular, leerJson, normalizarPeso, pesosDelLibro } from "../libro";
+import {
+  calcular,
+  incluirFila,
+  incluirMedicamento,
+  leerJson,
+  medicamentoPublico,
+  normalizarPeso,
+  pesosDelLibro,
+  textosDeLaFila,
+} from "../libro";
 import type { Calculo } from "../libro";
 import { prisma } from "../prisma";
 
@@ -36,8 +44,11 @@ rutasLibro.get("/pesos", (_req, res) => {
 });
 
 // GET /api/libro/alergenos
-rutasLibro.get("/alergenos", (_req, res) => {
-  res.json({ alergenos: ALERGENOS });
+rutasLibro.get("/alergenos", async (_req, res) => {
+  const alergenos = await prisma.alergeno.findMany({ orderBy: { id: "asc" }, include: { principioActivo: true } });
+  res.json({
+    alergenos: alergenos.map((alergeno) => ({ nombre: alergeno.nombre, principioActivo: alergeno.principioActivo.nombre })),
+  });
 });
 
 function pesoDelPedido(valor: unknown): { ingresado: number; peso: number } | string {
@@ -60,7 +71,10 @@ rutasLibro.get("/tabla", async (req, res) => {
 
   const filas = await prisma.filaLibro.findMany({
     where: { peso: elegido.peso, medicamento: { activo: true } },
-    include: { medicamento: { include: { categoria: true } } },
+    include: {
+      ...incluirFila,
+      medicamento: { include: { ...incluirMedicamento, categoria: { include: { nota: true } } } },
+    },
   });
   filas.sort(
     (a, b) =>
@@ -77,26 +91,23 @@ rutasLibro.get("/tabla", async (req, res) => {
     const { medicamento } = fila;
     let categoria = categorias.find((otra) => otra.clave === medicamento.categoria.clave);
     if (!categoria) {
-      categoria = { clave: medicamento.categoria.clave, nombre: medicamento.categoria.nombre, nota: medicamento.categoria.nota, items: [] };
+      categoria = {
+        clave: medicamento.categoria.clave,
+        nombre: medicamento.categoria.nombre,
+        nota: medicamento.categoria.nota?.texto ?? null,
+        items: [],
+      };
       categorias.push(categoria);
     }
+    const textos = textosDeLaFila(fila);
+    const { id: medicamentoId, ...datosMedicamento } = medicamentoPublico(medicamento);
     categoria.items.push({
-      medicamentoId: medicamento.id,
-      nombre: medicamento.nombre,
-      principioActivo: medicamento.principioActivo,
-      viaCima: medicamento.viaCima,
-      via: medicamento.via,
-      esCritico: medicamento.esCritico,
-      dosisKg: fila.dosisKg,
-      indicar: fila.indicar,
-      preparar: fila.preparar,
-      administrar: fila.administrar,
-      alerta: fila.alerta,
-      detalle: fila.detalle === "" ? [] : fila.detalle.split("\n"),
+      medicamentoId,
+      ...datosMedicamento,
+      ...textos,
       cantidadMin: fila.cantidadMin,
       cantidadMax: fila.cantidadMax,
-      unidad: fila.unidad,
-      correccion: fila.correccion,
+      unidad: fila.unidad.nombre,
     });
   }
 

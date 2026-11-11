@@ -2,7 +2,8 @@ import type { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 
 import { ALERGENOS, IDENTIDADES, MATRICULAS_SEMILLA } from "./datos-semilla";
-import { cargarPesos, leerJson, normalizarPeso } from "./libro";
+import { ESTADO_APROBADA, ESTADOS } from "./estados";
+import { cargarPesos, leerJson } from "./libro";
 import { prisma } from "./prisma";
 
 type FilaJson = {
@@ -24,31 +25,139 @@ type LibroJson = {
   tablas: { peso: number; secciones: Record<string, FilaJson[]> }[];
 };
 
+const HOSPITAL_DE_PRUEBA = "Hospital de Niños";
+
+function sinRepetir(nombres: string[]): string[] {
+  return [...new Set(nombres)];
+}
+
+function enTandas<T>(datos: T[], tamano: number): T[][] {
+  return Array.from({ length: Math.ceil(datos.length / tamano) }, (_, i) => datos.slice(i * tamano, (i + 1) * tamano));
+}
+
+function idDe(ids: Map<string, number>, nombre: string): number {
+  const id = ids.get(nombre);
+  if (id === undefined) throw new Error(`Falta ${nombre} en el catálogo`);
+  return id;
+}
+
+async function sembrarEstados(): Promise<void> {
+  for (const nombre of ESTADOS) {
+    await prisma.estadoCuenta.upsert({ where: { nombre }, update: {}, create: { nombre } });
+  }
+}
+
+async function sembrarCatalogosDelLibro(libro: LibroJson) {
+  const identidades = Object.values(IDENTIDADES).flat();
+
+  const unidades = sinRepetir(libro.tablas.flatMap((tabla) => Object.values(tabla.secciones).flatMap((filas) => filas.map((fila) => fila.unidad))));
+  for (const nombre of unidades) {
+    await prisma.unidad.upsert({ where: { nombre }, update: {}, create: { nombre } });
+  }
+
+  for (const nombre of sinRepetir(identidades.map((identidad) => identidad.via))) {
+    await prisma.via.upsert({ where: { nombre }, update: {}, create: { nombre } });
+  }
+
+  const nombresViaCima = sinRepetir(identidades.flatMap((identidad) => (identidad.viaCima ? [identidad.viaCima] : [])));
+  for (const nombre of nombresViaCima) {
+    await prisma.viaCima.upsert({ where: { nombre }, update: {}, create: { nombre } });
+  }
+
+  const principios = sinRepetir([
+    ...identidades.flatMap((identidad) => (identidad.principioActivo ? [identidad.principioActivo] : [])),
+    ...ALERGENOS.map((alergeno) => alergeno.principioActivo),
+  ]);
+  for (const nombre of principios) {
+    await prisma.principioActivo.upsert({ where: { nombre }, update: {}, create: { nombre } });
+  }
+
+  const principiosPorNombre = new Map((await prisma.principioActivo.findMany()).map((p) => [p.nombre, p.id]));
+  for (const alergeno of ALERGENOS) {
+    const principioActivoId = idDe(principiosPorNombre, alergeno.principioActivo);
+    await prisma.alergeno.upsert({
+      where: { nombre: alergeno.nombre },
+      update: { principioActivoId },
+      create: { nombre: alergeno.nombre, principioActivoId },
+    });
+  }
+
+  return {
+    unidades: new Map((await prisma.unidad.findMany()).map((u) => [u.nombre, u.id])),
+    vias: new Map((await prisma.via.findMany()).map((v) => [v.nombre, v.id])),
+    viasCima: new Map((await prisma.viaCima.findMany()).map((v) => [v.nombre, v.id])),
+    principios: principiosPorNombre,
+  };
+}
+
+type TextosDeFila = {
+  dosisKg?: string;
+  indicar?: string;
+  preparar?: string;
+  administrar?: string;
+  alerta?: string;
+  detalle: string[];
+  correccion?: { textoLibro: string; motivo: string };
+};
+
 async function sembrarLibro(): Promise<void> {
   const libro = leerJson<LibroJson>("libro.json");
+  const catalogos = await sembrarCatalogosDelLibro(libro);
   const idsActivos: number[] = [];
   const porNombre = new Map<string, number>();
 
   for (const [ordenCategoria, categoria] of libro.categorias.entries()) {
     const guardada = await prisma.categoria.upsert({
       where: { clave: categoria.clave },
-      update: { nombre: categoria.nombre, nota: categoria.nota ?? null, orden: ordenCategoria },
-      create: { clave: categoria.clave, nombre: categoria.nombre, nota: categoria.nota ?? null, orden: ordenCategoria },
+      update: { nombre: categoria.nombre, orden: ordenCategoria },
+      create: { clave: categoria.clave, nombre: categoria.nombre, orden: ordenCategoria },
     });
+
+    if (categoria.nota) {
+      await prisma.categoriaNota.upsert({
+        where: { categoriaId: guardada.id },
+        update: { texto: categoria.nota },
+        create: { categoriaId: guardada.id, texto: categoria.nota },
+      });
+    } else {
+      await prisma.categoriaNota.deleteMany({ where: { categoriaId: guardada.id } });
+    }
 
     for (const [orden, identidad] of (IDENTIDADES[categoria.clave] ?? []).entries()) {
       const datos = {
-        principioActivo: identidad.principioActivo ?? "",
-        viaCima: identidad.viaCima ?? "",
-        via: identidad.via,
+        viaId: idDe(catalogos.vias, identidad.via),
         esCritico: identidad.esCritico ?? false,
         activo: true,
         orden,
       };
-      const existente = await prisma.medicamento.findFirst({ where: { categoriaId: guardada.id, nombre: identidad.nombre } });
-      const medicamento = existente
-        ? await prisma.medicamento.update({ where: { id: existente.id }, data: datos })
-        : await prisma.medicamento.create({ data: { ...datos, nombre: identidad.nombre, categoriaId: guardada.id } });
+      const medicamento = await prisma.medicamento.upsert({
+        where: { categoriaId_nombre: { categoriaId: guardada.id, nombre: identidad.nombre } },
+        update: datos,
+        create: { ...datos, nombre: identidad.nombre, categoriaId: guardada.id },
+      });
+
+      if (identidad.principioActivo) {
+        const principioActivoId = idDe(catalogos.principios, identidad.principioActivo);
+        await prisma.medicamentoPrincipioActivo.upsert({
+          where: { medicamentoId: medicamento.id },
+          update: { principioActivoId },
+          create: { medicamentoId: medicamento.id, principioActivoId },
+        });
+      } else {
+        await prisma.medicamentoPrincipioActivo.deleteMany({ where: { medicamentoId: medicamento.id } });
+      }
+
+      if (identidad.viaCima) {
+        const viaCimaId = idDe(catalogos.viasCima, identidad.viaCima);
+        await prisma.medicamentoViaCima.upsert({
+          where: { medicamentoId: medicamento.id },
+          update: { viaCimaId },
+          create: { medicamentoId: medicamento.id, viaCimaId },
+        });
+      } else {
+        await prisma.medicamentoViaCima.deleteMany({ where: { medicamentoId: medicamento.id } });
+      }
+
       idsActivos.push(medicamento.id);
       porNombre.set(`${categoria.clave}/${identidad.nombre}`, medicamento.id);
     }
@@ -57,6 +166,7 @@ async function sembrarLibro(): Promise<void> {
   await prisma.medicamento.updateMany({ where: { id: { notIn: idsActivos } }, data: { activo: false } });
 
   const filas: Prisma.FilaLibroCreateManyInput[] = [];
+  const textos = new Map<string, TextosDeFila>();
   for (const tabla of libro.tablas) {
     for (const [seccion, items] of Object.entries(tabla.secciones)) {
       for (const item of items) {
@@ -68,51 +178,73 @@ async function sembrarLibro(): Promise<void> {
         filas.push({
           medicamentoId,
           peso: tabla.peso,
-          dosisKg: item.dosisKg ?? "",
-          indicar: item.indicar ?? "",
-          preparar: item.preparar ?? "",
-          administrar: item.administrar ?? "",
-          alerta: item.alerta ?? "",
-          detalle: (item.detalle ?? []).join("\n"),
           cantidadMin: item.cantidadMin,
           cantidadMax: item.cantidadMax,
-          unidad: item.unidad,
-          correccion: correccion ? `El libro imprime «${correccion.libro}» (${correccion.motivo}).` : "",
+          unidadId: idDe(catalogos.unidades, item.unidad),
+        });
+        textos.set(`${medicamentoId}/${tabla.peso}`, {
+          dosisKg: item.dosisKg,
+          indicar: item.indicar,
+          preparar: item.preparar,
+          administrar: item.administrar,
+          alerta: item.alerta,
+          detalle: item.detalle ?? [],
+          correccion: correccion ? { textoLibro: correccion.libro, motivo: correccion.motivo } : undefined,
         });
       }
     }
   }
 
-  const tandas = Array.from({ length: Math.ceil(filas.length / 400) }, (_, i) => filas.slice(i * 400, (i + 1) * 400));
-  await prisma.$transaction([prisma.filaLibro.deleteMany(), ...tandas.map((data) => prisma.filaLibro.createMany({ data }))]);
-  await cargarPesos();
-}
+  await prisma.$transaction([
+    prisma.filaLibro.deleteMany(),
+    ...enTandas(filas, 400).map((data) => prisma.filaLibro.createMany({ data })),
+  ]);
 
-async function limpiarAlergiasFueraDelLibro(): Promise<void> {
-  const nombres = ALERGENOS.map((alergeno) => alergeno.nombre);
-  await prisma.alergia.deleteMany({ where: { nombre: { notIn: nombres } } });
-}
+  const dosisKg: Prisma.FilaDosisKgCreateManyInput[] = [];
+  const indicar: Prisma.FilaIndicarCreateManyInput[] = [];
+  const preparar: Prisma.FilaPrepararCreateManyInput[] = [];
+  const administrar: Prisma.FilaAdministrarCreateManyInput[] = [];
+  const alerta: Prisma.FilaAlertaCreateManyInput[] = [];
+  const correccion: Prisma.FilaCorreccionCreateManyInput[] = [];
+  const detalle: Prisma.FilaDetalleCreateManyInput[] = [];
 
-async function completarDetalleDeDosis(): Promise<void> {
-  await prisma.dosis.updateMany({ where: { detalle: "" }, data: { detalle: "Registrada antes de usar las tablas del libro" } });
-}
-
-async function normalizarPesosDePacientes(): Promise<void> {
-  const pacientes = await prisma.usuario.findMany({ where: { pesoKg: { not: null } }, select: { id: true, pesoKg: true } });
-  for (const paciente of pacientes) {
-    const peso = normalizarPeso(paciente.pesoKg as number);
-    if (peso !== null && peso !== paciente.pesoKg) {
-      await prisma.usuario.update({ where: { id: paciente.id }, data: { pesoKg: peso } });
-    }
+  const guardadas = await prisma.filaLibro.findMany({ select: { id: true, medicamentoId: true, peso: true } });
+  for (const guardada of guardadas) {
+    const propios = textos.get(`${guardada.medicamentoId}/${guardada.peso}`);
+    if (!propios) continue;
+    const filaId = guardada.id;
+    if (propios.dosisKg) dosisKg.push({ filaId, texto: propios.dosisKg });
+    if (propios.indicar) indicar.push({ filaId, texto: propios.indicar });
+    if (propios.preparar) preparar.push({ filaId, texto: propios.preparar });
+    if (propios.administrar) administrar.push({ filaId, texto: propios.administrar });
+    if (propios.alerta) alerta.push({ filaId, texto: propios.alerta });
+    if (propios.correccion) correccion.push({ filaId, ...propios.correccion });
+    for (const [orden, linea] of propios.detalle.entries()) detalle.push({ filaId, orden, texto: linea });
   }
+
+  await prisma.$transaction([
+    ...enTandas(dosisKg, 800).map((data) => prisma.filaDosisKg.createMany({ data })),
+    ...enTandas(indicar, 800).map((data) => prisma.filaIndicar.createMany({ data })),
+    ...enTandas(preparar, 800).map((data) => prisma.filaPreparar.createMany({ data })),
+    ...enTandas(administrar, 800).map((data) => prisma.filaAdministrar.createMany({ data })),
+    ...enTandas(alerta, 800).map((data) => prisma.filaAlerta.createMany({ data })),
+    ...enTandas(correccion, 800).map((data) => prisma.filaCorreccion.createMany({ data })),
+    ...enTandas(detalle, 800).map((data) => prisma.filaDetalle.createMany({ data })),
+  ]);
+  await cargarPesos();
 }
 
 async function sembrarMatriculas(): Promise<void> {
   for (const registro of MATRICULAS_SEMILLA) {
-    await prisma.matricula.upsert({
-      where: { matricula: registro.matricula },
+    const especialidad = await prisma.especialidad.upsert({
+      where: { nombre: registro.especialidad },
       update: {},
-      create: registro,
+      create: { nombre: registro.especialidad },
+    });
+    await prisma.matricula.upsert({
+      where: { numero: registro.matricula },
+      update: {},
+      create: { numero: registro.matricula, nombre: registro.nombre, dni: registro.dni, especialidadId: especialidad.id },
     });
   }
 }
@@ -122,53 +254,59 @@ async function sembrarUsuarios(): Promise<void> {
 
   await prisma.usuario.create({
     data: {
-      rol: "admin",
       nombre: "Admin Kidose",
       email: "admin@kidose.com",
       contrasena: await bcrypt.hash("Admin123", 10),
       dni: "10000000",
+      administrador: { create: {} },
     },
   });
 
-  const laura = await prisma.usuario.create({
-    data: {
-      rol: "medico",
-      nombre: "Laura Fernández",
-      email: "medico@kidose.com",
-      contrasena: await bcrypt.hash("Medico123", 10),
-      dni: "30123456",
-      matricula: "123456",
-      especialidad: "Emergentología pediátrica",
-      hospital: "Hospital de Niños",
-    },
+  const hospital = await prisma.hospital.upsert({
+    where: { nombre: HOSPITAL_DE_PRUEBA },
+    update: {},
+    create: { nombre: HOSPITAL_DE_PRUEBA },
   });
 
-  const martin = await prisma.usuario.create({
-    data: {
-      rol: "medico",
-      nombre: "Martín Gómez",
-      email: "medico2@kidose.com",
-      contrasena: await bcrypt.hash("Medico123", 10),
-      dni: "28456789",
-      matricula: "234567",
-      especialidad: "Pediatría",
-      hospital: "Hospital de Niños",
-    },
-  });
+  async function crearMedico(nombre: string, email: string, dni: string, matricula: string) {
+    return prisma.usuario.create({
+      data: {
+        nombre,
+        email,
+        contrasena: await bcrypt.hash("Medico123", 10),
+        dni,
+        medico: {
+          create: {
+            matricula: { connect: { numero: matricula } },
+            hospital: { connect: { id: hospital.id } },
+            estado: { connect: { nombre: ESTADO_APROBADA } },
+          },
+        },
+      },
+    });
+  }
+
+  const laura = await crearMedico("Laura Fernández", "medico@kidose.com", "30123456", "123456");
+  const martin = await crearMedico("Martín Gómez", "medico2@kidose.com", "28456789", "234567");
 
   const lucia = await prisma.usuario.create({
     data: {
-      rol: "paciente",
       nombre: "Lucía Ramos",
       email: "paciente@kidose.com",
       contrasena: await bcrypt.hash("Paciente123", 10),
       dni: "52345678",
-      fechaNacimiento: new Date("2023-07-15T12:00:00Z"),
-      direccion: "AV SANTA FE 1234, Comuna 1, Ciudad Autónoma de Buenos Aires",
-      latitud: -34.5957,
-      longitud: -58.3835,
-      pesoKg: 14,
-      alergias: { create: [{ nombre: "Ketamina" }, { nombre: "Midazolam" }] },
+      paciente: {
+        create: {
+          fechaNacimiento: new Date("2023-07-15T12:00:00Z"),
+          direccion: "AV SANTA FE 1234, Comuna 1, Ciudad Autónoma de Buenos Aires",
+          latitud: -34.5957,
+          longitud: -58.3835,
+          pesoKg: 14,
+          alergias: {
+            create: [{ alergeno: { connect: { nombre: "Ketamina" } } }, { alergeno: { connect: { nombre: "Midazolam" } } }],
+          },
+        },
+      },
     },
   });
 
@@ -177,11 +315,8 @@ async function sembrarUsuarios(): Promise<void> {
     const fila = await prisma.filaLibro.findFirstOrThrow({ where: { medicamentoId: medicamento.id, peso: 14 } });
     return {
       medicamentoId: medicamento.id,
-      nombre: medicamento.nombre,
-      via: medicamento.via,
-      cantidad: fila.cantidadMax as number,
-      unidad: fila.unidad,
-      detalle: [fila.dosisKg, fila.indicar, fila.preparar].filter((parte) => parte !== "").join(" · "),
+      cantidad: fila.cantidadMax,
+      unidadId: fila.unidadId,
       hora: new Date(hora),
     };
   }
@@ -190,7 +325,7 @@ async function sembrarUsuarios(): Promise<void> {
     data: {
       pacienteId: lucia.id,
       medicoId: martin.id,
-      lugar: "Hospital de Niños",
+      hospitalId: hospital.id,
       pesoKg: 14,
       fecha: new Date("2026-05-03T12:40:00Z"),
       dosis: {
@@ -202,7 +337,7 @@ async function sembrarUsuarios(): Promise<void> {
     data: {
       pacienteId: lucia.id,
       medicoId: laura.id,
-      lugar: "Hospital de Niños",
+      hospitalId: hospital.id,
       pesoKg: 14,
       fecha: new Date("2026-08-12T00:05:00Z"),
       dosis: {
@@ -213,12 +348,10 @@ async function sembrarUsuarios(): Promise<void> {
 }
 
 export async function initDatabase(): Promise<void> {
+  await sembrarEstados();
   await sembrarMatriculas();
   await sembrarLibro();
   await sembrarUsuarios();
-  await normalizarPesosDePacientes();
-  await limpiarAlergiasFueraDelLibro();
-  await completarDetalleDeDosis();
 }
 
 if (require.main === module) {

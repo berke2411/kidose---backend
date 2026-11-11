@@ -8,112 +8,252 @@ datasource db {
 }
 
 model Usuario {
-  id              Int        @id @default(autoincrement())
-  rol             String
-  estado          String     @default("aprobada")
-  nombre          String
-  email           String     @unique
-  contrasena      String
-  dni             String     @unique
-  matricula       String?    @unique
-  especialidad    String?
-  hospital        String?
-  fechaNacimiento DateTime?
-  direccion       String?
-  latitud         Float?
-  longitud        Float?
-  pesoKg          Float?
-  alergias        Alergia[]
-  codigosQr       CodigoQr[]
-  createdAt       DateTime   @default(now())
-
-  atencionesRecibidas  Atencion[] @relation("PacienteAtendido")
-  atencionesRealizadas Atencion[] @relation("MedicoQueAtiende")
+  id            Int            @id @default(autoincrement())
+  nombre        String
+  email         String         @unique
+  contrasena    String
+  dni           String         @unique
+  createdAt     DateTime       @default(now())
+  administrador Administrador?
+  medico        Medico?
+  paciente      Paciente?
 }
 
-model Alergia {
-  id         Int      @id @default(autoincrement())
-  nombre     String
+model Administrador {
+  usuarioId Int     @id
+  usuario   Usuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+}
+
+model EstadoCuenta {
+  id      Int      @id @default(autoincrement())
+  nombre  String   @unique
+  medicos Medico[]
+}
+
+model Hospital {
+  id         Int        @id @default(autoincrement())
+  nombre     String     @unique
+  medicos    Medico[]
+  atenciones Atencion[]
+}
+
+model Especialidad {
+  id         Int         @id @default(autoincrement())
+  nombre     String      @unique
+  matriculas Matricula[]
+}
+
+model Matricula {
+  id             Int          @id @default(autoincrement())
+  numero         String       @unique
+  nombre         String
+  dni            String
+  especialidadId Int
+  especialidad   Especialidad @relation(fields: [especialidadId], references: [id])
+  medico         Medico?
+}
+
+model Medico {
+  usuarioId   Int          @id
+  usuario     Usuario      @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  matriculaId Int          @unique
+  matricula   Matricula    @relation(fields: [matriculaId], references: [id])
+  hospitalId  Int
+  hospital    Hospital     @relation(fields: [hospitalId], references: [id])
+  estadoId    Int
+  estado      EstadoCuenta @relation(fields: [estadoId], references: [id])
+  atenciones  Atencion[]
+}
+
+model Paciente {
+  usuarioId       Int               @id
+  usuario         Usuario           @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  fechaNacimiento DateTime
+  direccion       String
+  latitud         Float
+  longitud        Float
+  pesoKg          Float
+  alergias        PacienteAlergia[]
+  codigosQr       CodigoQr[]
+  atenciones      Atencion[]
+}
+
+model PrincipioActivo {
+  id           Int                          @id @default(autoincrement())
+  nombre       String                       @unique
+  alergenos    Alergeno[]
+  medicamentos MedicamentoPrincipioActivo[]
+}
+
+model Alergeno {
+  id                Int               @id @default(autoincrement())
+  nombre            String            @unique
+  principioActivoId Int
+  principioActivo   PrincipioActivo   @relation(fields: [principioActivoId], references: [id])
+  pacientes         PacienteAlergia[]
+}
+
+model PacienteAlergia {
   pacienteId Int
-  paciente   Usuario  @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
-  createdAt  DateTime @default(now())
+  paciente   Paciente @relation(fields: [pacienteId], references: [usuarioId], onDelete: Cascade)
+  alergenoId Int
+  alergeno   Alergeno @relation(fields: [alergenoId], references: [id])
+
+  @@id([pacienteId, alergenoId])
 }
 
 model CodigoQr {
   id         Int      @id @default(autoincrement())
   codigo     String   @unique
   pacienteId Int
-  paciente   Usuario  @relation(fields: [pacienteId], references: [id], onDelete: Cascade)
+  paciente   Paciente @relation(fields: [pacienteId], references: [usuarioId], onDelete: Cascade)
   venceEn    DateTime
-  createdAt  DateTime @default(now())
 }
 
-model Matricula {
-  id           Int      @id @default(autoincrement())
-  matricula    String   @unique
-  nombre       String
-  dni          String
-  especialidad String
-  createdAt    DateTime @default(now())
+model Unidad {
+  id     Int         @id @default(autoincrement())
+  nombre String      @unique
+  filas  FilaLibro[]
+  dosis  Dosis[]
+}
+
+model Via {
+  id           Int           @id @default(autoincrement())
+  nombre       String        @unique
+  medicamentos Medicamento[]
+}
+
+model ViaCima {
+  id           Int                  @id @default(autoincrement())
+  nombre       String               @unique
+  medicamentos MedicamentoViaCima[]
 }
 
 model Categoria {
-  id           Int           @id @default(autoincrement())
-  clave        String        @unique
+  id           Int            @id @default(autoincrement())
+  clave        String         @unique
   nombre       String
-  nota         String?
   orden        Int
+  nota         CategoriaNota?
   medicamentos Medicamento[]
-  createdAt    DateTime      @default(now())
+}
+
+model CategoriaNota {
+  categoriaId Int       @id
+  categoria   Categoria @relation(fields: [categoriaId], references: [id], onDelete: Cascade)
+  texto       String
 }
 
 model Medicamento {
-  id              Int          @id @default(autoincrement())
+  id              Int                         @id @default(autoincrement())
   categoriaId     Int
-  categoria       Categoria    @relation(fields: [categoriaId], references: [id])
+  categoria       Categoria                   @relation(fields: [categoriaId], references: [id])
   nombre          String
-  principioActivo String       @default("")
-  viaCima         String       @default("")
-  via             String       @default("")
-  esCritico       Boolean      @default(false)
-  activo          Boolean      @default(true)
+  viaId           Int
+  via             Via                         @relation(fields: [viaId], references: [id])
+  esCritico       Boolean                     @default(false)
+  activo          Boolean                     @default(true)
   orden           Int
+  principioActivo MedicamentoPrincipioActivo?
+  viaCima         MedicamentoViaCima?
   filas           FilaLibro[]
   dosis           Dosis[]
-  createdAt       DateTime     @default(now())
+
+  @@unique([categoriaId, nombre])
+}
+
+model MedicamentoPrincipioActivo {
+  medicamentoId     Int             @id
+  medicamento       Medicamento     @relation(fields: [medicamentoId], references: [id], onDelete: Cascade)
+  principioActivoId Int
+  principioActivo   PrincipioActivo @relation(fields: [principioActivoId], references: [id])
+}
+
+model MedicamentoViaCima {
+  medicamentoId Int         @id
+  medicamento   Medicamento @relation(fields: [medicamentoId], references: [id], onDelete: Cascade)
+  viaCimaId     Int
+  viaCima       ViaCima     @relation(fields: [viaCimaId], references: [id])
 }
 
 model FilaLibro {
-  id            Int         @id @default(autoincrement())
+  id            Int              @id @default(autoincrement())
   medicamentoId Int
-  medicamento   Medicamento @relation(fields: [medicamentoId], references: [id], onDelete: Cascade)
+  medicamento   Medicamento      @relation(fields: [medicamentoId], references: [id], onDelete: Cascade)
   peso          Float
-  dosisKg       String      @default("")
-  indicar       String      @default("")
-  preparar      String      @default("")
-  administrar   String      @default("")
-  alerta        String      @default("")
-  detalle       String      @default("")
   cantidadMin   Float
   cantidadMax   Float
-  unidad        String
-  correccion    String      @default("")
+  unidadId      Int
+  unidad        Unidad           @relation(fields: [unidadId], references: [id])
+  dosisKg       FilaDosisKg?
+  indicar       FilaIndicar?
+  preparar      FilaPreparar?
+  administrar   FilaAdministrar?
+  alerta        FilaAlerta?
+  correccion    FilaCorreccion?
+  detalle       FilaDetalle[]
 
   @@unique([medicamentoId, peso])
   @@index([peso])
 }
 
+model FilaDosisKg {
+  filaId Int       @id
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  texto  String
+}
+
+model FilaIndicar {
+  filaId Int       @id
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  texto  String
+}
+
+model FilaPreparar {
+  filaId Int       @id
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  texto  String
+}
+
+model FilaAdministrar {
+  filaId Int       @id
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  texto  String
+}
+
+model FilaAlerta {
+  filaId Int       @id
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  texto  String
+}
+
+model FilaCorreccion {
+  filaId     Int       @id
+  fila       FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  textoLibro String
+  motivo     String
+}
+
+model FilaDetalle {
+  filaId Int
+  fila   FilaLibro @relation(fields: [filaId], references: [id], onDelete: Cascade)
+  orden  Int
+  texto  String
+
+  @@id([filaId, orden])
+}
+
 model Atencion {
   id         Int      @id @default(autoincrement())
   pacienteId Int
-  paciente   Usuario  @relation("PacienteAtendido", fields: [pacienteId], references: [id])
+  paciente   Paciente @relation(fields: [pacienteId], references: [usuarioId])
   medicoId   Int
-  medico     Usuario  @relation("MedicoQueAtiende", fields: [medicoId], references: [id])
-  lugar      String
+  medico     Medico   @relation(fields: [medicoId], references: [usuarioId])
+  hospitalId Int
+  hospital   Hospital @relation(fields: [hospitalId], references: [id])
   pesoKg     Float
   fecha      DateTime @default(now())
   dosis      Dosis[]
-  createdAt  DateTime @default(now())
 }
 
 model Dosis {
@@ -122,11 +262,8 @@ model Dosis {
   atencion      Atencion    @relation(fields: [atencionId], references: [id], onDelete: Cascade)
   medicamentoId Int
   medicamento   Medicamento @relation(fields: [medicamentoId], references: [id])
-  nombre        String
-  via           String
   cantidad      Float
-  unidad        String
-  detalle       String      @default("")
+  unidadId      Int
+  unidad        Unidad      @relation(fields: [unidadId], references: [id])
   hora          DateTime
-  createdAt     DateTime    @default(now())
 }

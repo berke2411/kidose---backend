@@ -1,9 +1,10 @@
-import type { FilaLibro, Prisma, Usuario } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { Router } from "express";
 
-import { autenticar, soloRol } from "../auth";
+import { autenticar, rolDe, soloRol } from "../auth";
+import type { UsuarioSesion } from "../auth";
 import { prisma } from "../prisma";
-import { normalizarPeso } from "../libro";
+import { incluirFila, incluirMedicamento, medicamentoPublico, normalizarPeso, resumenDeLaFila } from "../libro";
 import { parseFecha, parseId, validarPeso } from "../validaciones";
 
 export const rutasAtenciones = Router();
@@ -11,16 +12,56 @@ export const rutasAtenciones = Router();
 rutasAtenciones.use(autenticar);
 
 const incluirAtencion = {
-  medico: { select: { id: true, nombre: true } },
-  dosis: { orderBy: { hora: "asc" as const }, include: { medicamento: true } },
-};
+  hospital: true,
+  medico: { include: { usuario: true } },
+  dosis: {
+    orderBy: { hora: "asc" },
+    include: { unidad: true, medicamento: { include: incluirMedicamento } },
+  },
+} satisfies Prisma.AtencionInclude;
+
+type AtencionCompleta = Prisma.AtencionGetPayload<{ include: typeof incluirAtencion }>;
+
+async function atencionesPublicas(atenciones: AtencionCompleta[]) {
+  const medicamentoIds = atenciones.flatMap((atencion) => atencion.dosis.map((dosis) => dosis.medicamentoId));
+  const pesos = atenciones.map((atencion) => atencion.pesoKg);
+  const filas = await prisma.filaLibro.findMany({
+    where: { medicamentoId: { in: medicamentoIds }, peso: { in: pesos } },
+    include: incluirFila,
+  });
+
+  return atenciones.map((atencion) => ({
+    id: atencion.id,
+    pacienteId: atencion.pacienteId,
+    medicoId: atencion.medicoId,
+    lugar: atencion.hospital.nombre,
+    pesoKg: atencion.pesoKg,
+    fecha: atencion.fecha,
+    medico: { id: atencion.medicoId, nombre: atencion.medico.usuario.nombre },
+    dosis: atencion.dosis.map((dosis) => {
+      const fila = filas.find((otra) => otra.medicamentoId === dosis.medicamentoId && otra.peso === atencion.pesoKg);
+      return {
+        id: dosis.id,
+        atencionId: dosis.atencionId,
+        medicamentoId: dosis.medicamentoId,
+        nombre: dosis.medicamento.nombre,
+        via: dosis.medicamento.via.nombre,
+        cantidad: dosis.cantidad,
+        unidad: dosis.unidad.nombre,
+        detalle: fila ? resumenDeLaFila(fila) : "",
+        hora: dosis.hora,
+        medicamento: medicamentoPublico(dosis.medicamento),
+      };
+    }),
+  }));
+}
 
 // GET /api/atenciones?pacienteId=1
 rutasAtenciones.get("/", soloRol("medico", "paciente"), async (req, res) => {
-  const usuario: Usuario = res.locals.usuario;
+  const usuario: UsuarioSesion = res.locals.usuario;
   let pacienteId: number | null;
 
-  if (usuario.rol === "paciente") {
+  if (rolDe(usuario) === "paciente") {
     pacienteId = req.query.pacienteId === undefined ? usuario.id : parseId(req.query.pacienteId);
     if (pacienteId !== usuario.id) {
       res.status(403).json({ error: "No tenés permiso para ver este historial" });
@@ -39,18 +80,13 @@ rutasAtenciones.get("/", soloRol("medico", "paciente"), async (req, res) => {
     orderBy: { fecha: "desc" },
     include: incluirAtencion,
   });
-  res.json(atenciones);
+  res.json(await atencionesPublicas(atenciones));
 });
-
-function resumenDeLaFila(fila: FilaLibro): string {
-  const partes = [fila.dosisKg, fila.indicar, fila.administrar === "" ? "" : `Administrar ${fila.administrar}`, fila.preparar];
-  const lineas = fila.detalle === "" ? [] : fila.detalle.split("\n");
-  return [...partes, ...lineas].filter((parte) => parte !== "").join(" · ").slice(0, 600);
-}
 
 // POST /api/atenciones
 rutasAtenciones.post("/", soloRol("medico"), async (req, res) => {
-  const medico: Usuario = res.locals.usuario;
+  const usuario: UsuarioSesion = res.locals.usuario;
+  const medico = usuario.medico!;
   const cuerpo = req.body ?? {};
 
   const pacienteId = parseId(cuerpo.pacienteId);
@@ -79,7 +115,7 @@ rutasAtenciones.post("/", soloRol("medico"), async (req, res) => {
     return;
   }
 
-  const paciente = await prisma.usuario.findFirst({ where: { id: pacienteId, rol: "paciente" } });
+  const paciente = await prisma.paciente.findUnique({ where: { usuarioId: pacienteId } });
   if (!paciente) {
     res.status(404).json({ error: "No existe el paciente" });
     return;
@@ -96,7 +132,7 @@ rutasAtenciones.post("/", soloRol("medico"), async (req, res) => {
   }
   const medicamentos = await prisma.medicamento.findMany({
     where: { id: { in: ids } },
-    include: { filas: { where: { peso: pesoKg } } },
+    include: { filas: { where: { peso: pesoKg }, include: incluirFila } },
   });
 
   const dosisParaCrear: Prisma.DosisUncheckedCreateWithoutAtencionInput[] = [];
@@ -131,22 +167,19 @@ rutasAtenciones.post("/", soloRol("medico"), async (req, res) => {
 
     dosisParaCrear.push({
       medicamentoId: medicamento.id,
-      nombre: medicamento.nombre,
-      via: medicamento.via,
       cantidad,
-      unidad: fila.unidad,
-      detalle: resumenDeLaFila(fila),
+      unidadId: fila.unidadId,
       hora,
     });
   }
 
   const atencion = await prisma.$transaction(async (tx) => {
-    await tx.usuario.update({ where: { id: pacienteId }, data: { pesoKg } });
+    await tx.paciente.update({ where: { usuarioId: pacienteId }, data: { pesoKg } });
     return tx.atencion.create({
       data: {
         pacienteId,
-        medicoId: medico.id,
-        lugar: medico.hospital ?? "",
+        medicoId: medico.usuarioId,
+        hospitalId: medico.hospitalId,
         pesoKg,
         dosis: { create: dosisParaCrear },
       },
@@ -154,5 +187,6 @@ rutasAtenciones.post("/", soloRol("medico"), async (req, res) => {
     });
   });
 
-  res.status(201).json(atencion);
+  const [publica] = await atencionesPublicas([atencion]);
+  res.status(201).json(publica);
 });

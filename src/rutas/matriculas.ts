@@ -14,16 +14,16 @@ rutasMatriculas.get("/:matricula", async (req, res) => {
     return;
   }
 
-  const registrado = await prisma.matricula.findUnique({ where: { matricula } });
+  const registrado = await prisma.matricula.findUnique({ where: { numero: matricula }, include: { especialidad: true } });
   if (!registrado) {
     res.status(404).json({ error: "Esta matrícula no figura en el registro" });
     return;
   }
 
   res.json({
-    matricula: registrado.matricula,
+    matricula: registrado.numero,
     nombre: registrado.nombre,
     dni: registrado.dni,
-    especialidad: registrado.especialidad,
+    especialidad: registrado.especialidad.nombre,
   });
 });

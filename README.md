@@ -26,7 +26,7 @@ npm run dev                # queda escuchando en http://localhost:3000
 
 Después, el frontend: `npx expo start` en la otra carpeta. Primero el backend, después Expo.
 
-Scripts: `dev` (desarrollo con recarga), `build` (compila a `dist/`), `start` (corre `dist/`), `prisma:generate`, `prisma:migrate`, `db:init` (`prisma db push --accept-data-loss` + datos iniciales), `verificar:libro`.
+Scripts: `dev` (desarrollo con recarga), `build` (compila a `dist/`), `start` (corre `dist/`), `prisma:generate`, `prisma:migrate`, `db:init` (`prisma db push --accept-data-loss` + datos iniciales: si el esquema cambió, la base de desarrollo se reconstruye), `verificar:libro`.
 
 `.env`:
 
@@ -36,7 +36,7 @@ JWT_SECRET="un-texto-largo-y-secreto"
 PORT=3000
 ```
 
-El `.env` y la base (`prisma/dev.db`) no se suben a git. Para empezar de cero: borrar `prisma/dev.db` y correr `npm run db:init`.
+El `.env` y la base (`prisma/dev.db`) no se suben a git. Para empezar de cero: borrar `prisma/dev.db` y correr `npm run db:init`. Si la base es de una versión anterior del esquema y `db:init` falla con "Added the required column", correr una vez `npx prisma db push --force-reset` (borra los datos) y después `npm run db:init`.
 
 ## Datos iniciales
 
@@ -47,7 +47,7 @@ El `.env` y la base (`prisma/dev.db`) no se suben a git. Para empezar de cero: b
 | Libro | Las 38 tablas por peso del libro de Medicamentos en Emergencias Pediátricas (2 a 80 kg), con lo que el libro imprime en cada fila. Ver `data/libro.json` y `src/datos-semilla.ts`. |
 | Historial | La paciente de prueba tiene dos atenciones de ejemplo. |
 
-Las tablas se cargan de `data/libro.json` (extraído del PDF del libro) cada vez que arranca la API; `src/datos-semilla.ts` solo agrega lo que el libro no dice (principio activo y vía en CIMA, qué se resalta en rojo). Los pesos son los de las tablas: cualquier peso (del registro, de una atención o de una consulta) se pasa al de la tabla que no lo supera (11,7 kg se usa como 11 kg), y a los pacientes cargados antes se les normaliza el peso al correr `npm run db:init`. Los errores de imprenta del libro están corregidos en `libro.json` y listados en `correcciones` (cada fila corregida lo avisa en la app). Lo que el libro trae fuera de las tablas (algoritmos, sedación, analgesia, etc.) está en `data/generales.json`, con las dosis por kg y sus topes para que la API las calcule. `npm run verificar:libro` revisa que cada dosis sea la dosis por kg por el peso y que cada volumen coincida con la concentración que indica el libro.
+Las tablas se cargan de `data/libro.json` (extraído del PDF del libro) cada vez que arranca la API; `src/datos-semilla.ts` solo agrega lo que el libro no dice (principio activo y vía en CIMA, qué se resalta en rojo). Los pesos son los de las tablas: cualquier peso (del registro, de una atención o de una consulta) se pasa al de la tabla que no lo supera (11,7 kg se usa como 11 kg). Los errores de imprenta del libro están corregidos en `libro.json` y listados en `correcciones` (cada fila corregida lo avisa en la app). Lo que el libro trae fuera de las tablas (algoritmos, sedación, analgesia, etc.) está en `data/generales.json`, con las dosis por kg y sus topes para que la API las calcule. `npm run verificar:libro` revisa que cada dosis sea la dosis por kg por el peso y que cada volumen coincida con la concentración que indica el libro.
 
 ## Autenticación
 
@@ -101,12 +101,16 @@ Invoke-RestMethod http://localhost:3000/api/auth/login -Method Post -ContentType
 
 | Modelo | Para qué |
 |---|---|
-| `Usuario` | Una tabla para médico, paciente y admin (`rol`). Los campos que no corresponden al rol quedan en null |
-| `Alergia` | Alergias del paciente (1 paciente → N alergias) |
+| `Usuario` | Datos comunes de toda cuenta: nombre, email, contraseña y DNI |
+| `Administrador`, `Medico`, `Paciente` | Un usuario es de uno solo de estos tipos (misma clave que `Usuario`). Cada uno guarda solo sus propios datos, así ninguna columna queda en null |
+| `EstadoCuenta`, `Hospital`, `Especialidad` | Tablas de valores que el médico y la atención referencian en vez de repetir el texto |
+| `Matricula` | Registro de matrículas contra el que se verifica a los médicos (su especialidad sale de acá) |
+| `PrincipioActivo`, `Alergeno`, `PacienteAlergia` | Sustancias del libro que se pueden cargar como alergia y su relación muchos a muchos con el paciente |
 | `CodigoQr` | Código aleatorio con vencimiento que muestra el QR del paciente |
-| `Matricula` | Registro de matrículas contra el que se verifica a los médicos |
-| `Categoria`, `Medicamento`, `FilaLibro` | Secciones del libro, sus indicaciones y lo que el libro imprime para cada peso |
-| `Atencion`, `Dosis` | Historial: una atención tiene muchas dosis suministradas |
+| `Categoria`, `Medicamento`, `Via`, `ViaCima`, `Unidad` | Secciones del libro, sus indicaciones y las tablas de valores que usan |
+| `CategoriaNota`, `MedicamentoPrincipioActivo`, `MedicamentoViaCima` | Datos opcionales de la categoría y del medicamento: la fila existe solo si el dato existe |
+| `FilaLibro` y `FilaDosisKg`, `FilaIndicar`, `FilaPreparar`, `FilaAdministrar`, `FilaAlerta`, `FilaCorreccion`, `FilaDetalle` | Lo que el libro imprime para cada medicamento y peso; cada texto opcional vive en su propia tabla |
+| `Atencion`, `Dosis` | Historial: una atención (paciente, médico, hospital, peso) tiene muchas dosis suministradas (medicamento, cantidad, unidad, hora). El nombre, la vía y el detalle se leen del medicamento y del libro |
 
 ## Qué hace cada archivo
 
@@ -118,7 +122,7 @@ Invoke-RestMethod http://localhost:3000/api/auth/login -Method Post -ContentType
 | `data/libro.json`, `data/generales.json` | Contenido del libro (tablas por peso y resto) |
 | `scripts/verificar-libro.ts` | Chequeo de las cuentas del libro |
 | `src/prisma.ts` | Única instancia de `PrismaClient` |
-| `src/auth.ts` | Token JWT, middleware de sesión y de roles |
+| `src/auth.ts` | Token JWT, middleware de sesión y de roles (el rol se deduce de si el usuario es administrador, médico o paciente) |
 | `src/validaciones.ts` | Validaciones hechas a mano (sin regex ni librerías) |
 | `src/rutas/*.ts` | Un archivo por recurso |
 

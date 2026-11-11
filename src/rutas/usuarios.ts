@@ -1,6 +1,7 @@
 import { Router } from "express";
 
-import { autenticar, soloRol, usuarioPublico } from "../auth";
+import { autenticar, cargarPerfil, incluirPerfil, soloRol, usuarioPublico } from "../auth";
+import { ESTADO_APROBADA, ESTADO_BAJA, ESTADO_PENDIENTE, ESTADO_RECHAZADA, ESTADOS } from "../estados";
 import { prisma } from "../prisma";
 import { parseId, texto } from "../validaciones";
 
@@ -8,13 +9,11 @@ export const rutasUsuarios = Router();
 
 rutasUsuarios.use(autenticar, soloRol("admin"));
 
-const ESTADOS = ["pendiente", "aprobada", "rechazada", "baja"];
-
 const TRANSICIONES: Record<string, string[]> = {
-  pendiente: ["aprobada", "rechazada"],
-  aprobada: ["baja"],
-  baja: ["aprobada"],
-  rechazada: [],
+  [ESTADO_PENDIENTE]: [ESTADO_APROBADA, ESTADO_RECHAZADA],
+  [ESTADO_APROBADA]: [ESTADO_BAJA],
+  [ESTADO_BAJA]: [ESTADO_APROBADA],
+  [ESTADO_RECHAZADA]: [],
 };
 
 // GET /api/usuarios?estado=pendiente
@@ -26,8 +25,9 @@ rutasUsuarios.get("/", async (req, res) => {
   }
 
   const medicos = await prisma.usuario.findMany({
-    where: { rol: "medico", ...(estado !== "" ? { estado } : {}) },
+    where: { medico: estado !== "" ? { is: { estado: { nombre: estado } } } : { isNot: null } },
     orderBy: { createdAt: "desc" },
+    include: incluirPerfil,
   });
   res.json(medicos.map((medico) => usuarioPublico(medico)));
 });
@@ -41,22 +41,24 @@ rutasUsuarios.patch("/:id", async (req, res) => {
   }
 
   const estado = texto(req.body?.estado);
-  if (estado !== "aprobada" && estado !== "rechazada" && estado !== "baja") {
+  if (estado !== ESTADO_APROBADA && estado !== ESTADO_RECHAZADA && estado !== ESTADO_BAJA) {
     res.status(400).json({ error: "El estado debe ser aprobada, rechazada o baja" });
     return;
   }
 
-  const medico = await prisma.usuario.findUnique({ where: { id } });
-  if (!medico || medico.rol !== "medico") {
+  const usuario = await cargarPerfil(id);
+  if (!usuario || !usuario.medico) {
     res.status(404).json({ error: "No existe la solicitud" });
     return;
   }
 
-  if (!(TRANSICIONES[medico.estado] ?? []).includes(estado)) {
-    res.status(409).json({ error: `No se puede pasar una cuenta de ${medico.estado} a ${estado}` });
+  const estadoActual = usuario.medico.estado.nombre;
+  if (!(TRANSICIONES[estadoActual] ?? []).includes(estado)) {
+    res.status(409).json({ error: `No se puede pasar una cuenta de ${estadoActual} a ${estado}` });
     return;
   }
 
-  const actualizado = await prisma.usuario.update({ where: { id }, data: { estado } });
-  res.json(usuarioPublico(actualizado));
+  await prisma.medico.update({ where: { usuarioId: id }, data: { estado: { connect: { nombre: estado } } } });
+  const actualizado = await cargarPerfil(id);
+  res.json(usuarioPublico(actualizado!));
 });
