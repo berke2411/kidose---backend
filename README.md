@@ -78,10 +78,10 @@ Errores: siempre `{ "error": "mensaje" }`. Códigos: 200 lectura/actualización 
 | GET | `/api/libro/categorias/:clave?peso=` | médico | Una sola sección de la tabla para ese peso (se pasa al de la tabla que corresponde). 404 si la sección no existe |
 | GET | `/api/libro/fichas` | médico | Índice de las fichas fuera de las tablas por peso, más las fórmulas por edad |
 | GET | `/api/libro/fichas/:clave?peso=` | médico | Una sola ficha, con las dosis calculadas para ese peso. 404 si la ficha no existe |
-
-El libro no se manda entero: la app pide primero el índice y después solo la sección que el médico abre, para el peso elegido.
 | GET | `/api/atenciones?pacienteId=` | médico (obligatorio) o paciente (solo las suyas) | Historial, de la más nueva a la más vieja |
 | POST | `/api/atenciones` | médico | Body `{ pacienteId, pesoKg, dosis: [{ medicamentoId, cantidad, hora }] }`. El peso se pasa al de la tabla del libro; valida que cada dosis esté dentro de lo que el libro indica para ese medicamento y ese peso; guarda la atención y actualiza el peso del paciente en una sola transacción. 201 |
+
+El libro no se manda entero: la app pide primero el índice y después solo la sección que el médico abre, para el peso elegido.
 
 ## Probar la API sin la app (PowerShell)
 
