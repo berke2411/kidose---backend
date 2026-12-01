@@ -52,8 +52,9 @@ rutasLibro.get("/alergenos", async (_req, res) => {
 });
 
 function pesoDelPedido(valor: unknown): { ingresado: number; peso: number } | string {
-  const ingresado = Number(String(valor ?? "").split(",").join("."));
-  if (!Number.isFinite(ingresado)) return "Falta el peso";
+  const texto = String(valor ?? "").trim();
+  const ingresado = Number(texto.split(",").join("."));
+  if (texto === "" || !Number.isFinite(ingresado)) return "Falta el peso";
   const peso = normalizarPeso(ingresado);
   if (peso === null) return `El libro no tiene tablas para menos de ${pesosDelLibro()[0]} kg`;
   return { ingresado, peso };
@@ -61,79 +62,89 @@ function pesoDelPedido(valor: unknown): { ingresado: number; peso: number } | st
 
 rutasLibro.use(autenticar, soloRol("medico"));
 
-// GET /api/libro/tabla?peso=10
-rutasLibro.get("/tabla", async (req, res) => {
+// El libro se pide por partes: primero el índice (nombres de las secciones)
+// y después solo la sección que el médico abre, para el peso elegido.
+
+// GET /api/libro/categorias
+rutasLibro.get("/categorias", async (_req, res) => {
+  const categorias = await prisma.categoria.findMany({
+    where: { medicamentos: { some: { activo: true } } },
+    orderBy: { orden: "asc" },
+  });
+  res.json({ categorias: categorias.map((categoria) => ({ clave: categoria.clave, nombre: categoria.nombre })) });
+});
+
+// GET /api/libro/categorias/resucitacion?peso=10
+rutasLibro.get("/categorias/:clave", async (req, res) => {
   const elegido = pesoDelPedido(req.query.peso);
   if (typeof elegido === "string") {
     res.status(400).json({ error: elegido });
+    return;
+  }
+
+  const categoria = await prisma.categoria.findUnique({ where: { clave: req.params.clave }, include: { nota: true } });
+  if (!categoria) {
+    res.status(404).json({ error: "La sección no existe" });
     return;
   }
 
   const filas = await prisma.filaLibro.findMany({
-    where: { peso: elegido.peso, medicamento: { activo: true } },
-    include: {
-      ...incluirFila,
-      medicamento: { include: { ...incluirMedicamento, categoria: { include: { nota: true } } } },
-    },
+    where: { peso: elegido.peso, medicamento: { activo: true, categoriaId: categoria.id } },
+    include: { ...incluirFila, medicamento: { include: incluirMedicamento } },
+    orderBy: { medicamento: { orden: "asc" } },
   });
-  filas.sort(
-    (a, b) =>
-      a.medicamento.categoria.orden - b.medicamento.categoria.orden || a.medicamento.orden - b.medicamento.orden
-  );
 
-  const categorias: {
-    clave: string;
-    nombre: string;
-    nota: string | null;
-    items: object[];
-  }[] = [];
-  for (const fila of filas) {
-    const { medicamento } = fila;
-    let categoria = categorias.find((otra) => otra.clave === medicamento.categoria.clave);
-    if (!categoria) {
-      categoria = {
-        clave: medicamento.categoria.clave,
-        nombre: medicamento.categoria.nombre,
-        nota: medicamento.categoria.nota?.texto ?? null,
-        items: [],
-      };
-      categorias.push(categoria);
-    }
-    const textos = textosDeLaFila(fila);
-    const { id: medicamentoId, ...datosMedicamento } = medicamentoPublico(medicamento);
-    categoria.items.push({
+  const items = filas.map((fila) => {
+    const { id: medicamentoId, ...datosMedicamento } = medicamentoPublico(fila.medicamento);
+    return {
       medicamentoId,
       ...datosMedicamento,
-      ...textos,
+      ...textosDeLaFila(fila),
       cantidadMin: fila.cantidadMin,
       cantidadMax: fila.cantidadMax,
       unidad: fila.unidad.nombre,
-    });
-  }
+    };
+  });
 
-  res.json({ pesoIngresado: elegido.ingresado, peso: elegido.peso, categorias });
+  res.json({
+    pesoIngresado: elegido.ingresado,
+    peso: elegido.peso,
+    clave: categoria.clave,
+    nombre: categoria.nombre,
+    nota: categoria.nota?.texto ?? null,
+    items,
+  });
 });
 
-// GET /api/libro/generales?peso=10
-rutasLibro.get("/generales", (req, res) => {
+// GET /api/libro/fichas
+rutasLibro.get("/fichas", (_req, res) => {
+  res.json({
+    fichas: generales.fichas.map((ficha) => ({ clave: ficha.clave, nombre: ficha.nombre })),
+    formulas: generales.formulas,
+  });
+});
+
+// GET /api/libro/fichas/sedacion?peso=10
+rutasLibro.get("/fichas/:clave", (req, res) => {
   const elegido = pesoDelPedido(req.query.peso);
   if (typeof elegido === "string") {
     res.status(400).json({ error: elegido });
     return;
   }
 
-  const fichas = generales.fichas.map((ficha) => ({
+  const ficha = generales.fichas.find((otra) => otra.clave === req.params.clave);
+  if (!ficha) {
+    res.status(404).json({ error: "La ficha no existe" });
+    return;
+  }
+
+  res.json({
+    peso: elegido.peso,
     clave: ficha.clave,
     nombre: ficha.nombre,
     items: ficha.items.map(({ calc, ...item }) => ({
       ...item,
       calculos: (calc ?? []).map((regla) => calcular(regla, elegido.peso)).filter((resultado) => resultado !== null),
     })),
-  }));
-
-  res.json({
-    peso: elegido.peso,
-    formulas: generales.formulas,
-    fichas,
   });
 });
